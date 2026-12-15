@@ -11,7 +11,6 @@ Views chosen by the ?view= URL parameter:
 
 import base64
 import io
-import random
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -20,6 +19,7 @@ from pathlib import Path
 import streamlit as st
 import streamlit.components.v1 as components
 
+import assessments as A
 import notify
 import store as S
 
@@ -30,56 +30,24 @@ st.set_page_config(page_title="The Tot Spot",
 
 LOGO_PATH = Path(__file__).resolve().parent / "assets" / "logo.png"  # load next to app.py
 
-# warm one-liners shown after a child is checked out
-CHECKOUT_QUOTES = [
-    "Every child is a different kind of flower, and together they make a beautiful garden.",
-    "Children are not things to be molded, but people to be unfolded.",
-    "The days are long, but the years are short.",
-    "There is no love like that of a parent for a child.",
-    "Play is the highest form of learning.",
-    "Kids don't remember what you teach them — they remember who you are.",
-    "The best thing to spend on your children is your time.",
-    "Childhood is a journey, not a race.",
-    "You are your child's favorite hello and hardest goodbye.",
-    "Let them be little — they're only small once.",
-    "A happy child is a curious child.",
-    "Today's little moments become tomorrow's precious memories.",
-    "Great things start with small hands.",
-    "The way we talk to our children becomes their inner voice.",
-    "Children see magic because they look for it.",
-    "In the eyes of a child, there are seven million wonders of the world.",
-    "Encourage the effort, celebrate the growth.",
-    "A little progress each day adds up to big results.",
-    "Kindness is a language every child understands.",
-    "Behind every child who believes in themselves is a parent who believed first.",
-    "Curiosity is the wick in the candle of learning.",
-    "Mistakes are proof that they're trying.",
-    "Little by little, day by day, they grow in every way.",
-    "Tiny people, mighty hearts.",
-    "Home is where their little story begins.",
-    "Raising little ones is a big job — and you're doing great.",
-    "The best classrooms have the most laughter.",
-    "Watch a child at play and you'll see wonder in action.",
-    "Small moments, big memories.",
-    "Every day may not be good, but there's something good in every day.",
-    "Cheering your family on, today and every day.",
-    "Learning is a treasure that follows its owner everywhere.",
-    "You're doing better than you think.",
-    "The soul is healed by being with children.",
-    "Little hands and little feet, growing bigger every week.",
-    "Thanks for sharing your little one with us today.",
-    "Give them roots to grow and wings to fly.",
-    "A child's laughter is the best sound in the world.",
-    "Every child deserves someone in their corner — glad we can be part of yours.",
-    "Slow down and enjoy the little years.",
-]
-
-
 def _logo_data_uri() -> str:
+    # The logo is embedded in the page on every screen refresh, so send a
+    # right-sized copy (sharp on an iPad) instead of the full ~190 KB original.
     try:
-        return "data:image/png;base64," + base64.b64encode(LOGO_PATH.read_bytes()).decode()
+        raw = LOGO_PATH.read_bytes()
     except Exception:
         return ""
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw))
+        im.thumbnail((640, 640))
+        buf = io.BytesIO()
+        im.save(buf, "PNG", optimize=True)
+        if buf.tell() < len(raw):
+            raw = buf.getvalue()
+    except Exception:
+        pass  # Pillow missing or odd file: fall back to the original
+    return "data:image/png;base64," + base64.b64encode(raw).decode()
 
 
 LOGO_URI = _logo_data_uri()
@@ -222,6 +190,11 @@ def _daily_log_raw(kid_id, date_iso):
     return store.get_daily_log(kid_id, date_iso)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def _assessments_raw(kid_id):
+    return store.list_assessments(kid_id)
+
+
 def cached_kids():
     return _safe(_kids_raw, [])
 
@@ -262,6 +235,8 @@ _WRITE_CLEARS = {
     "add_update": ["_updates_raw"], "add_update_photos": ["_updates_raw"],
     "add_album_photo": ["_album_raw"], "delete_album_photo": ["_album_raw"],
     "upsert_daily_log": ["_daily_logs_raw", "_daily_log_raw"],
+    "save_assessment": ["_assessments_raw"], "delete_assessment": ["_assessments_raw"],
+    "setup_assessments": ["_assessments_raw"],
 }
 
 if not st.session_state.get("_store_wrapped"):
@@ -701,6 +676,37 @@ def notify_families(subject: str, heading: str, message: str, recipients: list[s
     return sent
 
 
+def kid_emails(k: dict) -> list[str]:
+    """Every family email on file for one child (both parents)."""
+    out = []
+    for f in ("login_email", "email", "parent2_email"):
+        e = (k.get(f) or "").strip()
+        if e and "@" in e and e.lower() not in [x.lower() for x in out]:
+            out.append(e)
+    return out
+
+
+def send_assessment_email(to: list[str], subject: str, html: str, text: str) -> int:
+    logo = _logo_bytes()
+    inline = [("totspotlogo", logo, "png")] if logo else None
+    sent = 0
+    for e in to:
+        ok, _ = notify.send_email(EMAIL_CFG, subject, text, to=e, html=html, inline_images=inline)
+        if ok:
+            sent += 1
+    return sent
+
+
+def render_assessments_admin(enrolled):
+    A.admin_tab(
+        sorted(enrolled, key=lambda k: k["name"].lower()),
+        list_fn=_assessments_raw, save_fn=store.save_assessment, delete_fn=store.delete_assessment,
+        setup_fn=store.setup_assessments, today_fn=lambda: S.today_iso(TZ),
+        stamp_fn=lambda: S.now_local(TZ).strftime("%b %d, %Y"), send_fn=send_assessment_email,
+        recipients_fn=kid_emails, portal_url=f"{APP_URL}/?view=parent", website_url=WEBSITE_URL,
+        contact=CONTACT, photo_fn=_photo_url)
+
+
 def menu_nav(options: list[str], key: str, logout: bool = False) -> str:
     """A '☰ Menu' button that opens a popup list of sections; returns the chosen one."""
     st.session_state.setdefault(key, options[0])
@@ -750,113 +756,28 @@ def _reset_fails(scope: str):
 
 
 # ------------------------------------------------------------------ KIOSK (PIN)
-_WCODE = {
-    0: ("☀️", "Clear"), 1: ("🌤️", "Mainly clear"), 2: ("⛅", "Partly cloudy"), 3: ("☁️", "Overcast"),
-    45: ("🌫️", "Fog"), 48: ("🌫️", "Fog"), 51: ("🌦️", "Drizzle"), 53: ("🌦️", "Drizzle"),
-    55: ("🌦️", "Drizzle"), 56: ("🌧️", "Freezing drizzle"), 57: ("🌧️", "Freezing drizzle"),
-    61: ("🌧️", "Light rain"), 63: ("🌧️", "Rain"), 65: ("🌧️", "Heavy rain"),
-    66: ("🌧️", "Freezing rain"), 67: ("🌧️", "Freezing rain"),
-    71: ("🌨️", "Light snow"), 73: ("🌨️", "Snow"), 75: ("🌨️", "Heavy snow"), 77: ("🌨️", "Snow grains"),
-    80: ("🌦️", "Showers"), 81: ("🌦️", "Showers"), 82: ("⛈️", "Heavy showers"),
-    85: ("🌨️", "Snow showers"), 86: ("🌨️", "Snow showers"),
-    95: ("⛈️", "Thunderstorm"), 96: ("⛈️", "Thunderstorm"), 99: ("⛈️", "Thunderstorm"),
-}
-
-
-# World-Weather-Online codes (used by the wttr.in fallback) -> emoji
-_WWO = {
-    "113": "☀️", "116": "🌤️", "119": "☁️", "122": "☁️",
-    "143": "🌫️", "248": "🌫️", "260": "🌫️",
-    "176": "🌦️", "263": "🌦️", "266": "🌦️", "281": "🌧️", "284": "🌧️", "293": "🌦️", "296": "🌦️",
-    "299": "🌧️", "302": "🌧️", "305": "🌧️", "308": "🌧️", "311": "🌧️", "314": "🌧️",
-    "353": "🌦️", "356": "🌧️", "359": "🌧️",
-    "179": "🌨️", "182": "🌨️", "185": "🌧️", "227": "🌨️", "230": "❄️",
-    "317": "🌨️", "320": "🌨️", "323": "🌨️", "326": "🌨️", "329": "🌨️", "332": "🌨️",
-    "335": "🌨️", "338": "🌨️", "350": "🌨️", "362": "🌨️", "365": "🌨️", "368": "🌨️",
-    "371": "🌨️", "374": "🌧️", "377": "🌧️",
-    "200": "⛈️", "386": "⛈️", "389": "⛈️", "392": "⛈️", "395": "⛈️",
-}
-
-_WX_UA = {"User-Agent": "TheTotSpot-Kiosk/1.0 (contactthetotspot@gmail.com)"}
-
-
-def _fetch_open_meteo():
-    import requests
-    r = requests.get("https://api.open-meteo.com/v1/forecast",
-                     params={"latitude": 33.6292, "longitude": -112.3680,
-                             "current": "temperature_2m,weather_code",
-                             "temperature_unit": "fahrenheit", "timezone": "America/Phoenix"},
-                     headers=_WX_UA, timeout=8)
-    r.raise_for_status()
-    c = r.json().get("current", {})
-    if c.get("temperature_2m") is None:
-        raise ValueError("no temperature in response")
-    emoji, desc = _WCODE.get(int(c.get("weather_code", 0)), ("🌡️", ""))
-    return {"temp": round(c["temperature_2m"]), "emoji": emoji, "desc": desc}
-
-
-def _fetch_wttr():
-    import requests
-    r = requests.get("https://wttr.in/85388", params={"format": "j1"},
-                     headers={"User-Agent": "curl/8"}, timeout=8)
-    r.raise_for_status()
-    cc = (r.json().get("current_condition") or [{}])[0]
-    if cc.get("temp_F") is None:
-        raise ValueError("no temperature in response")
-    desc = (cc.get("weatherDesc") or [{}])[0].get("value", "").strip()
-    emoji = _WWO.get(str(cc.get("weatherCode", "")), "🌡️")
-    return {"temp": round(float(cc["temp_F"])), "emoji": emoji, "desc": desc}
-
-
-# Small process-level cache. Keep good data for 10 min, but retry a *failure*
-# after only 90s -- Streamlit Cloud's shared egress IP can get rate-limited by a
-# single free weather source, and we don't want a stale "unavailable" for 10 min.
-_WCACHE = {"ts": 0.0, "data": None}
-
-
-def get_weather():
-    """Current weather for Surprise, AZ. Tries two independent free sources
-    (Open-Meteo, then wttr.in). Returns {"temp","emoji","desc"} or None."""
-    ttl = 600 if _WCACHE["data"] else 90
-    if _WCACHE["ts"] and (time.time() - _WCACHE["ts"]) < ttl:
-        return _WCACHE["data"]
-    data = None
-    for fn in (_fetch_open_meteo, _fetch_wttr):
-        try:
-            data = fn()
-            break
-        except Exception:
-            continue
-    _WCACHE["ts"] = time.time()
-    _WCACHE["data"] = data
-    return data
-
-
-# One tidy row across the top of the kiosk: time (left) · logo (center) · weather (right)
+# One tidy row across the top of the kiosk: time (left) · logo (center)
 _DASH_HTML = """
 <div id="totdash">
 <style>
 #totdash{font-family:'Baloo 2','Nunito',sans-serif}
-/* cluster time + logo + weather together in the center (not a full-width bar) */
+/* cluster time + logo together in the center (not a full-width bar) */
 #totdash .row{display:flex;align-items:center;justify-content:center;flex-wrap:nowrap;gap:1.4rem;padding:0 .2rem}
 #totdash .side{flex:0 0 auto;min-width:0}
 #totdash .l{text-align:right}
-#totdash .r{text-align:left}
 #totdash .mid{flex:0 0 auto;text-align:center;padding:0 .2rem}
 #totdash .mid img{width:40vw;max-width:340px;max-height:150px;object-fit:contain}
 #totdash .lbl{color:#8A94A6;font-weight:700;font-size:.95rem;line-height:1.1}
-#totdash #tdclock,#totdash .wx{font-size:2.1rem;font-weight:800;color:#2B2B2B;line-height:1.05}
-#totdash .wx{white-space:nowrap}
+#totdash #tdclock{font-size:2.1rem;font-weight:800;color:#2B2B2B;line-height:1.05}
 @media(max-width:600px){
   #totdash .row{gap:.6rem}
-  #totdash #tdclock,#totdash .wx{font-size:1.45rem}
+  #totdash #tdclock{font-size:1.45rem}
   #totdash .lbl{font-size:.75rem}
 }
 </style>
 <div class="row">
   <div class="side l"><div id="tdclock">--:--</div><div id="tddate" class="lbl"></div></div>
   <div class="mid">__LOGOIMG__</div>
-  <div class="side r">__WEATHER__</div>
 </div>
 </div>
 <script>
@@ -869,16 +790,10 @@ _DASH_HTML = """
 
 
 def kiosk_dashboard():
-    w = get_weather()
-    if w:
-        weather = (f"<div class='wx'>{w['emoji']} {w['temp']}&deg;F</div>"
-                   f"<div class='lbl'>{w['desc']} &middot; Surprise, AZ</div>")
-    else:
-        weather = "<div class='lbl'>Weather<br>unavailable</div>"
     logo = (f"<img src='{LOGO_URI}' alt='The Tot Spot'>" if LOGO_URI
             else "<div style=\"font-family:'Baloo 2',cursive;font-weight:800;"
                  "font-size:1.5rem;color:#F4978E\">The Tot Spot</div>")
-    html = _DASH_HTML.replace("__LOGOIMG__", logo).replace("__WEATHER__", weather)
+    html = _DASH_HTML.replace("__LOGOIMG__", logo)
     try:
         st.html(html, unsafe_allow_javascript=True)
     except TypeError:
@@ -910,28 +825,112 @@ def avatar_uri(gender: str) -> str:
 
 
 # --- photo check-in grid -----------------------------------------------------
-# One tap per child (no laggy per-digit keypad). Each child's oval photo IS the
-# tap target; tapping toggles them in/out. Full rerun per tap is fine now that a
-# check-in is a single action rather than 6 keystrokes.
-def _ci_toggle(kid_id: str, first: str):
+# One tap per child: each child's oval photo IS the tap target and toggles them
+# in/out. To keep taps instant on the iPad:
+#   * only the grid redraws after a tap (it's a fragment), not the whole page;
+#   * today's check-ins live in the session and change the moment a photo is
+#     tapped, while the save to Airtable runs in the background;
+#   * Airtable is re-read only when a photo is tapped and the copy is over 10
+#     minutes old (to pick up changes made in Admin), never on a timer, so an
+#     idle kiosk doesn't eat into Airtable's free monthly request limit.
+_KIOSK_REFRESH_S = 600
+
+
+@st.cache_resource
+def _save_pool():
+    from concurrent.futures import ThreadPoolExecutor
+    # one worker keeps saves in order, so a check-out never runs before its check-in
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="kiosk-save")
+
+
+def _kiosk_state(on_tap: bool = False) -> dict:
     date_iso = S.today_iso(TZ)
-    todays = {c["kid_id"]: c for c in cached_checkins(date_iso)}
-    rec = todays.get(kid_id)
+    ks = st.session_state.get("kiosk_ci")
+    # re-read after a failed save, or on a tap once the copy is old; never while saves are pending
+    stale = bool(ks) and ks["date"] == date_iso and not ks["pending"] and (
+        ks["loaded"] == 0 or (on_tap and time.time() - ks["loaded"] > _KIOSK_REFRESH_S))
+    if not ks or ks["date"] != date_iso or stale:
+        ks = {"date": date_iso, "loaded": time.time(), "pending": [],
+              "recs": {c["kid_id"]: dict(c) for c in cached_checkins(date_iso)}}
+        st.session_state.kiosk_ci = ks
+    return ks
+
+
+def _kiosk_settle(ks: dict) -> list[str]:
+    """Apply finished background saves; return first names whose save failed."""
+    waiting, failed = [], []
+    for p in ks["pending"]:
+        fut = p["fut"]
+        if not fut.done():
+            waiting.append(p)
+        elif fut.exception() is not None:
+            failed.append(p["first"])
+        elif p["kind"] == "in":
+            r = ks["recs"].get(p["kid"])
+            if r is not None and r.get("_add") is fut:
+                r["id"] = fut.result()["id"]
+                r.pop("_add", None)
+    ks["pending"] = waiting
+    if failed:
+        ks["loaded"] = 0  # re-read Airtable so the screen shows what really saved
+    return failed
+
+
+def _ci_toggle(kid_id: str, first: str):
+    ks = _kiosk_state(on_tap=True)
+    pool = _save_pool()
+    now = S.time_str(TZ)
+    rec = ks["recs"].get(kid_id)
     if rec is not None and not rec.get("check_out"):
-        store.set_checkout(rec["id"], S.time_str(TZ))
+        rec["check_out"] = now
+        rec_id, add_fut = rec.get("id"), rec.get("_add")
+
+        def _save_out():
+            store.set_checkout(rec_id or add_fut.result()["id"], now)
+
+        ks["pending"].append({"kid": kid_id, "first": first, "kind": "out", "fut": pool.submit(_save_out)})
         st.session_state.kflash = f"Have a great rest of your day, {first}! See you next time. 👋"
-        st.session_state.kquote = random.choice(CHECKOUT_QUOTES)
     else:
-        store.add_checkin(kid_id, date_iso, S.time_str(TZ))
+        fut = pool.submit(store.add_checkin, kid_id, ks["date"], now)
+        ks["recs"][kid_id] = {"id": "", "kid_id": kid_id, "date": ks["date"],
+                              "check_in": now, "check_out": "", "_add": fut}
+        ks["pending"].append({"kid": kid_id, "first": first, "kind": "in", "fut": fut})
         st.session_state.kflash = f"Have a great day, {first}! See you in a few. 🌈"
 
 
+def _photo_url(k: dict) -> str:
+    # Airtable's thumbnail is a fraction of the full photo's size and plenty sharp here
+    if k["child_photo"]:
+        ph = k["child_photo"][0]
+        return ph.get("thumb") or ph["url"]
+    return avatar_uri(k.get("gender"))
+
+
+def _as_fragment(fn):
+    """Rerun just this part of the page (and refresh it every few seconds so a
+    background save that failed is reported). Older Streamlit: plain function."""
+    frag = getattr(st, "fragment", None)
+    if frag is None:
+        return fn
+    try:
+        return frag(run_every=5)(fn)
+    except TypeError:
+        return frag(fn)
+
+
+@_as_fragment
 def checkin_grid(enrolled: list[dict]):
+    ks = _kiosk_state()
+    failed = _kiosk_settle(ks)
+    if failed:
+        st.error(f"Couldn't save {', '.join(sorted(set(failed)))}. Please tap again.")
+        ks = _kiosk_state()
+    if flash := st.session_state.pop("kflash", ""):
+        st.success(flash)
     if not enrolled:
         st.info("No children are scheduled for check-in today.")
         return
-    date_iso = S.today_iso(TZ)
-    todays = {c["kid_id"]: c for c in cached_checkins(date_iso)}
+    todays = ks["recs"]
 
     def inside(k):
         r = todays.get(k["id"])
@@ -940,7 +939,7 @@ def checkin_grid(enrolled: list[dict]):
     # per-child styling: turn each button into a big tappable oval photo
     rules = []
     for k in enrolled:
-        img = k["child_photo"][0]["url"] if k["child_photo"] else avatar_uri(k.get("gender"))
+        img = _photo_url(k)
         ring = "#7DBE6A" if inside(k) else "#EAD9F2"
         sel = f'div[class*="st-key-ci_{k["id"]}"] button'
         face = ("background-image:linear-gradient(rgba(0,0,0,0) 46%,rgba(0,0,0,.66)),"
@@ -1012,11 +1011,6 @@ def view_kiosk():
     if not check_password():
         return
 
-    if flash := st.session_state.pop("kflash", ""):
-        st.success(flash)
-    if quote := st.session_state.pop("kquote", ""):
-        st.markdown(f"<div style='text-align:center;font-style:italic;color:{COLORS['muted']};"
-                    f"font-size:1.05rem;margin:.2rem 0 .4rem'>💬 {quote}</div>", unsafe_allow_html=True)
     banner()
 
     enrolled = [k for k in cached_kids() if k["status"] == "Enrolled"]
@@ -1304,10 +1298,13 @@ def view_admin():
     m2.metric("Enrolled", len(enrolled))
     m3.metric("Here today", here_now)
 
-    t_wait, t_kids, t_photos, t_today, t_logs, t_ann, t_upd, t_album = st.tabs(
+    t_wait, t_kids, t_photos, t_today, t_logs, t_assess, t_ann, t_upd, t_album = st.tabs(
         [f"Waitlist ({len(waitlist)})", f"Children ({len(enrolled)})", "📸 Photos",
-         "Today", "Daily Logs", "Announcements", "Daily Update", "Album"]
+         "Today", "Daily Logs", "📋 Assessments", "Announcements", "Daily Update", "Album"]
     )
+
+    with t_assess:
+        render_assessments_admin(enrolled)
 
     with t_wait:
         wl_now = S.now_local(TZ)
@@ -1863,9 +1860,11 @@ def view_parent():
 
     book_count = sum(len(it["photos"]) for k in kids for it in cached_album(k["id"]))
     book_label = f"📖 Scrapbook ({book_count})" if book_count else "📖 Scrapbook"
-    t_home, t_daily, t_news, t_profile, t_book, t_contact = st.tabs(
-        ["🏠 Home", "📋 Daily Report", "📣 Announcements", "🪪 Profile", book_label, "📇 Contact"]
+    t_home, t_daily, t_prog, t_news, t_profile, t_book, t_contact = st.tabs(
+        ["🏠 Home", "📋 Daily Report", "📈 Progress", "📣 Announcements", "🪪 Profile", book_label, "📇 Contact"]
     )
+    with t_prog:
+        A.parent_tab(kids, list_fn=_assessments_raw)
     with t_home:
         for k in kids:
             if k["child_photo"]:
