@@ -35,6 +35,7 @@ ANNOUNCEMENTS_TABLE = "Announcements"
 UPDATES_TABLE = "Daily Updates"
 LOGS_TABLE = "Daily Logs"
 ALBUM_TABLE = "Album"
+ASSESSMENTS_TABLE = "Assessments"   # learning check-ins; the results live as JSON in "Data"
 
 # Daily-log field names + option lists (shared with the app UI)
 LOG_FIELDS = {
@@ -157,7 +158,7 @@ class LocalStore:
 
     def _read(self) -> dict:
         db = json.loads(self.path.read_text(encoding="utf-8"))
-        for key in ("kids", "checkins", "announcements", "updates", "daily_logs", "album"):
+        for key in ("kids", "checkins", "announcements", "updates", "daily_logs", "album", "assessments"):
             db.setdefault(key, [])
         return db
 
@@ -324,6 +325,27 @@ class LocalStore:
         db["album"] = [a for a in db["album"] if a["id"] != item_id]
         self._write(db)
 
+    # assessments (learning check-ins)
+    def list_assessments(self, kid_id: str) -> list[dict]:
+        items = [a for a in self._read()["assessments"] if a["kid_id"] == kid_id]
+        return sorted(items, key=lambda a: a.get("date", ""))
+
+    def save_assessment(self, a: dict) -> dict:
+        db = self._read()
+        rec = {k: a.get(k) for k in ("id", "kid_id", "date", "status", "shared", "emailed", "data")}
+        rec["id"] = rec["id"] or str(uuid.uuid4())
+        db["assessments"] = [x for x in db["assessments"] if x["id"] != rec["id"]] + [rec]
+        self._write(db)
+        return rec
+
+    def delete_assessment(self, assessment_id: str) -> None:
+        db = self._read()
+        db["assessments"] = [a for a in db["assessments"] if a["id"] != assessment_id]
+        self._write(db)
+
+    def setup_assessments(self) -> tuple[bool, str]:
+        return True, "ready"
+
 
 # ============================================================ AIRTABLE BACKEND
 class AirtableStore:
@@ -345,6 +367,8 @@ class AirtableStore:
                 api = Api(token, timeout=(5, 20))
             except TypeError:
                 api = Api(token)
+        self._api, self._base_id = api, base_id
+        self.assessments = api.table(base_id, ASSESSMENTS_TABLE)
         self.kids = api.table(base_id, KIDS_TABLE)
         self.checkins = api.table(base_id, CHECKINS_TABLE)
         self.announcements = api.table(base_id, ANNOUNCEMENTS_TABLE)
@@ -356,7 +380,10 @@ class AirtableStore:
     def _attachments(value) -> list[dict]:
         out = []
         for a in value or []:
-            out.append({"filename": a.get("filename", ""), "url": a.get("url", "")})
+            # Airtable makes a ~512px "large" thumbnail of each image; the kiosk uses it
+            # instead of the full-size photo so the grid loads fast on the iPad.
+            thumb = ((a.get("thumbnails") or {}).get("large") or {}).get("url", "")
+            out.append({"filename": a.get("filename", ""), "url": a.get("url", ""), "thumb": thumb})
         return out
 
     @classmethod
@@ -536,6 +563,52 @@ class AirtableStore:
 
     def delete_album_photo(self, item_id: str) -> None:
         self.album.delete(item_id)
+
+    # assessments (learning check-ins): one row per check-in, results as JSON
+    @staticmethod
+    def _assessment_from_record(rec: dict) -> dict:
+        f = {k.strip(): v for k, v in rec.get("fields", {}).items()}
+        try:
+            data = json.loads(f.get("Data") or "{}")
+        except ValueError:
+            data = {}
+        return {"id": rec["id"], "kid_id": f.get("Child ID", ""), "date": f.get("Date", ""),
+                "status": f.get("Status", "draft") or "draft", "shared": f.get("Shared", "") == "Yes",
+                "emailed": f.get("Emailed", ""), "data": data}
+
+    def list_assessments(self, kid_id: str) -> list[dict]:
+        recs = self.assessments.all(formula="{Child ID}='%s'" % kid_id)
+        return sorted([self._assessment_from_record(r) for r in recs], key=lambda a: a["date"])
+
+    def save_assessment(self, a: dict) -> dict:
+        payload = {"Child ID": a["kid_id"], "Date": a["date"], "Status": a.get("status") or "draft",
+                   "Shared": "Yes" if a.get("shared") else "", "Emailed": a.get("emailed") or "",
+                   "Data": json.dumps(a.get("data") or {})}
+        rec = (self.assessments.update(a["id"], payload) if a.get("id")
+               else self.assessments.create(payload))
+        return self._assessment_from_record(rec)
+
+    def delete_assessment(self, assessment_id: str) -> None:
+        self.assessments.delete(assessment_id)
+
+    def setup_assessments(self) -> tuple[bool, str]:
+        """Create the Assessments table if it's missing (needs the token's
+        schema.bases:write scope, like _schema_build.py)."""
+        try:
+            base = self._api.base(self._base_id)
+            if any(t.name == ASSESSMENTS_TABLE for t in base.schema().tables):
+                return True, "ready"
+            base.create_table(ASSESSMENTS_TABLE, fields=[
+                {"name": "Child ID", "type": "singleLineText"},
+                {"name": "Date", "type": "singleLineText"},
+                {"name": "Status", "type": "singleLineText"},
+                {"name": "Shared", "type": "singleLineText"},
+                {"name": "Emailed", "type": "singleLineText"},
+                {"name": "Data", "type": "multilineText"},
+            ])
+            return True, "created"
+        except Exception as e:  # noqa: BLE001 - shown to the admin as a setup hint
+            return False, str(e)
 
 
 # --- Backend selection --------------------------------------------------------
